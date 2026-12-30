@@ -583,3 +583,50 @@ other = "*"
         assert c.returncode == 0, c.stderr
         assert p.lockfile["develop"]["shared"]["version"] == "==1.0"
         assert p.lockfile["develop"]["tool"]["version"] == "==1.0"
+
+
+@pytest.mark.dev
+@pytest.mark.upgrade
+@pytest.mark.parametrize("backend", ["pip", "pure-python"])
+@pytest.mark.parametrize("dev_package", ["tool", "unrelated"])
+def test_partial_lock_rejects_an_outdated_default_pin(
+    pipenv_instance_file_pypi, tmp_path, dev_package, backend
+):
+    index = tmp_path / "index"
+    add_to_index(index, "shared", "1.0")
+    add_to_index(index, "shared", "2.0")
+    add_to_index(index, "tool", "1.0", requires=["shared<2"])
+    add_to_index(index, "unrelated", "1.0")
+
+    with pipenv_instance_file_pypi() as p:
+        pipfile = f"""
+[[source]]
+url = "{index.as_uri()}"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+shared = "==1.0"
+"""
+        p.pipfile_path.write_text(pipfile)
+        c = p.pipenv("lock")
+        assert c.returncode == 0, c.stderr
+        lock = p.lockfile_path.read_bytes()
+
+        p.pipfile_path.write_text(
+            pipfile.replace("==1.0", "==2.0") + f'\n[dev-packages]\n{dev_package} = "*"\n'
+        )
+        for command in ["lock", "update"]:
+            c = p.pipenv(f"{command} --categories dev-packages --resolver {backend}")
+            assert c.returncode == 1, c.stderr
+            message = " ".join(c.stderr.split())
+            assert "[packages] does not allow the locked shared anymore" in message
+            assert p.lockfile_path.read_bytes() == lock
+
+        # A named package is locked against the old pin, but the lock stays stale.
+        c = p.pipenv(f"upgrade --dev --resolver {backend} {dev_package}")
+        assert c.returncode == 0, c.stderr
+        assert "Lockfile is out of date for shared" in " ".join(c.stderr.split())
+        assert p.lockfile["default"]["shared"]["version"] == "==1.0"
+        c = p.pipenv("verify")
+        assert c.returncode == 1, c.stdout

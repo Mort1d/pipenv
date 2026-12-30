@@ -33,6 +33,7 @@ from pipenv.routines.sync import do_sync
 from pipenv.utils import err
 from pipenv.utils.constants import VCS_LIST
 from pipenv.utils.dependencies import (
+    COMPARE_OP,
     add_index_to_pipfile_with_trust_check,
     expansive_install_req_from_line,
     filter_disjoint_platform_constraints,
@@ -420,14 +421,47 @@ def get_modified_pipfile_entries(project, pipfile_categories):
 def _contradicts_specifier(specifier, locked_version):
     """Whether a pin is certainly not allowed by a specifier.
 
-    False for anything that is not a specifier and a pin: ``*``, a bare ``1.0``, or
-    an entry skipped on this platform, which is locked with its own specifier.
+    False for anything that is not a specifier and a pin: ``*``, or an entry skipped
+    on this platform, which is locked with its own specifier.
     """
+    if COMPARE_OP.match(specifier) is None:
+        specifier = f"=={specifier}"  # A bare version is a pin.
     try:
         version = Version(locked_version.removeprefix("=="))
         return not SpecifierSet(specifier).contains(version, prereleases=True)
     except ValueError:
         return False
+
+
+def get_outdated_default_pins(project, lockfile):
+    """Names of ``[packages]`` entries that no longer allow their locked pin.
+
+    Like _get_unlocked_names, this must not report anything right after
+    ``pipenv lock``. Entries without a pin are left to get_default_pins.
+    """
+    pins = {
+        canonicalize_name(name): pin
+        for name, pin in lockfile.get("default", {}).items()
+        if isinstance(pin, Mapping)
+    }
+    names = []
+    for name, entry in project.pipfile.packages.items():
+        pin = pins.get(canonicalize_name(name))
+        if pin is None or not isinstance(entry, (str, Mapping)):
+            continue
+        sources = (*VCS_LIST, "path", "file")
+        if isinstance(entry, Mapping) and any(key in entry for key in sources):
+            # The lock can spell a path or URL in another way, so only look for one.
+            is_outdated = not any(key in pin for key in sources)
+        else:
+            specifier = entry.get("version") if isinstance(entry, Mapping) else entry
+            is_outdated = _has_new_source(project, name, entry, pin, "packages") or (
+                isinstance(specifier, str)
+                and _contradicts_specifier(specifier, pin.get("version", ""))
+            )
+        if is_outdated:
+            names.append(name)
+    return sorted(names)
 
 
 def _is_left_out_of_pylock(project, entry):
@@ -1239,6 +1273,9 @@ def upgrade(
         # Only the requested packages were resolved. With other Pipfile edits left,
         # the current hash would make verify and --deploy accept an incomplete lock.
         unlocked = _get_unlocked_names(project, lockfile, category_resolutions)
+        if use_default_constraints and "default" not in categories:
+            outdated = get_outdated_default_pins(project, lockfile)
+            unlocked = sorted({*unlocked, *outdated})
         if unlocked:
             err.print(
                 f"Lockfile is out of date for {rich_escape(', '.join(unlocked))}. "

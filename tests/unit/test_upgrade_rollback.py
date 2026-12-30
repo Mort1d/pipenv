@@ -14,7 +14,13 @@ from pipenv.project import Project
 from pipenv.routines import update
 from pipenv.routines.context import RoutineContext
 from pipenv.routines.install import do_install
-from pipenv.routines.update import _get_unlocked_names, do_update, upgrade
+from pipenv.routines.lock import do_lock
+from pipenv.routines.update import (
+    _get_unlocked_names,
+    do_update,
+    get_outdated_default_pins,
+    upgrade,
+)
 from pipenv.utils.pylock import PylockError
 
 PIPFILE = b"""\
@@ -905,3 +911,56 @@ def test_only_excluded_entries_may_be_missing_from_pylock(
     project.lockfile._pylock_marker_environment.return_value = environment
 
     assert _get_unlocked_names(project, {"default": {}}, {}) == names
+
+
+GIT = {"git": "https://example.org/six.git", "ref": "main"}
+
+
+@pytest.mark.parametrize(
+    "entry, pin, is_outdated",
+    [
+        ("==2.0", {"version": "==1.0"}, True),
+        ("2.0", {"version": "==1.0"}, True),
+        (">=2", {"version": "==1.0"}, True),
+        ({"version": "~=2.0", "extras": ["x"]}, {"version": "==1.0"}, True),
+        (GIT, {"version": "==1.0"}, True),
+        ({"path": "./six"}, {"version": "==1.0"}, True),
+        ("==1.0", {"path": "./six"}, True),
+        ({"version": "*", "index": "alt"}, {"version": "==1.0", "index": "pypi"}, True),
+        # All of these can be in a new lock.
+        ("*", {"version": "==1.0", "index": "pypi"}, False),
+        ("1.0", {"version": "==1.0"}, False),
+        ("~=1.0", {"version": "==1.5"}, False),
+        ("==2.0rc1", {"version": "==2.0rc1"}, False),
+        ({"version": "*", "index": "alt"}, {"version": "==1.0", "index": "alt"}, False),
+        ({"version": ">=1", "sys_platform": "== 'other'"}, {"version": ">=1"}, False),
+        (GIT, {**GIT, "ref": "0123456789abcdef0123456789abcdef01234567"}, False),
+        ({"file": "file:///tmp/six.whl"}, {"file": "../six.whl"}, False),
+        ("*", {**GIT, "index": "pypi"}, False),
+        (1.11, {"version": "==1.0"}, False),
+    ],
+)
+def test_outdated_default_pins(entry, pin, is_outdated):
+    project = mock.Mock()
+    project.pipfile.packages = {"Six": entry, "new": "==1.0"}
+    project.sources.get_default_index.return_value = {"name": "pypi"}
+
+    names = get_outdated_default_pins(project, {"default": {"six": pin}})
+
+    assert names == (["Six"] if is_outdated else [])
+
+
+def test_partial_lock_ignores_outdated_pins_without_default_constraints(
+    project, monkeypatch
+):
+    settings = b"[pipenv]\nuse_default_constraints = false\n\n"
+    Path("Pipfile").write_bytes(settings + PIPFILE.replace(b'six = "*"', b'six = "==2"'))
+    lock_all = mock.Mock(side_effect=lock_every_package)
+    monkeypatch.setattr("pipenv.utils.resolver.venv_resolve_deps", lock_all)
+
+    do_lock(project, RoutineContext.from_cli(categories=("docs",)))
+
+    assert lock_all.call_args.kwargs["resolved_default_deps"] is None
+    assert Project(chdir=False).lockfile.load()["docs"] == {
+        "sphinx": {"version": "==2.0"}
+    }
