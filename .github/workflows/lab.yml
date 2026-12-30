@@ -1,0 +1,119 @@
+name: lab
+on:
+  push:
+    branches: ['lab/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.code }} / ${{ matrix.part }} / ${{ matrix.backend }}
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, windows]
+        code: [fix, main]
+        part: [unit, integ0, integ1, integ2]
+        backend: [default]
+        include:
+          - { os: ubuntu, code: fix, part: integ0, backend: pip }
+          - { os: ubuntu, code: fix, part: integ1, backend: pip }
+          - { os: ubuntu, code: fix, part: integ2, backend: pip }
+          - { os: ubuntu, code: main, part: integ0, backend: pip }
+          - { os: ubuntu, code: main, part: integ1, backend: pip }
+          - { os: ubuntu, code: main, part: integ2, backend: pip }
+    env:
+      PIPENV_DEFAULT_PYTHON_VERSION: "3.12"
+      PYTHONWARNINGS: ignore:DEPRECATION
+      PYTHONIOENCODING: "utf-8"
+      GIT_ASK_YESNO: "false"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - if: matrix.code == 'main'
+        run: git checkout dae175a6 -- pipenv tests news
+      - run: python -m pip install --upgrade pip setuptools wheel
+      - if: runner.os == 'Linux'
+        run: bash .github/test-venvs.sh
+      - name: Install dependencies
+        run: |
+          git submodule sync
+          git submodule update --init --recursive
+          python -m pip install -e . --upgrade
+          pipenv install --deploy --dev --python=3.12
+          pipenv run python -m pip install -e ".[tests,dev]" --upgrade
+      - if: runner.os == 'Linux'
+        run: python -m pip install uv==0.12.20
+      - name: Run tests
+        env:
+          PIPENV_NOSPIN: "1"
+          PIPENV_COMPILE_BYTECODE: deferred
+          CI: "1"
+          PYPI_VENDOR_DIR: "./tests/pypi/"
+          GIT_SSH_COMMAND: ssh -o StrictHostKeyChecking=accept-new -o CheckHostIP=no
+          PART: ${{ matrix.part }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          if [ "$BACKEND" = pip ]; then export PIPENV_RESOLVER=pip; fi
+          if [ "$PART" = unit ]; then files=tests/unit; else
+            files=$(ls tests/integration/test_*.py | awk -v n="${PART#integ}" 'NR % 3 == n')
+          fi
+          echo "$files"
+          pipenv run pytest -ra -n auto --dist worksteal -q --junitxml=junit.xml $files > run.log 2>&1
+      - name: Result
+        if: always()
+        run: |
+          tail -n 1 run.log || true
+          grep -aE "^(FAILED|ERROR) " run.log | cut -c1-220 | sort || true
+      - name: New tests against the old code
+        if: matrix.os == 'ubuntu' && matrix.code == 'main' && matrix.part == 'unit' && !cancelled()
+        run: |
+          git checkout "$GITHUB_SHA" -- tests/unit/test_upgrade_rollback.py tests/integration/test_upgrade.py
+          pipenv run pytest -n auto -q tests/unit/test_upgrade_rollback.py tests/integration/test_upgrade.py > new.log 2>&1 || true
+          tail -n 1 new.log
+          grep -aE "^(FAILED|ERROR) " new.log | cut -c1-220 | sort
+  new-tests:
+    name: new tests / ${{ matrix.code }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [previous-commit, main]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - if: matrix.code == 'previous-commit'
+        run: git checkout cdeb5419 -- pipenv/routines/lock.py pipenv/routines/update.py pipenv/utils/dependencies.py
+      - if: matrix.code == 'main'
+        run: git checkout dae175a6 -- pipenv
+      - run: |
+          python -m pip install --upgrade pip setuptools wheel
+          git submodule update --init --recursive
+          python -m pip install -e ".[tests,dev]"
+      - run: |
+          python -m pytest -n auto -q tests/integration/test_upgrade.py -k "outdated_default_pin or not_comparable or unlocked_default or default_pins" > new.log 2>&1 || true
+          tail -n 1 new.log
+          grep -aE "^(FAILED|ERROR) " new.log | cut -c1-260 | sort
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: 3.x
+      - run: |
+          python -m pip install pre-commit==4.6.0
+          pre-commit run --all-files --show-diff-on-failure
