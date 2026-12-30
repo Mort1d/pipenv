@@ -1,0 +1,37 @@
+  new-tests:
+    name: new tests / ${{ matrix.code }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [previous-commit, main]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - if: matrix.code == 'previous-commit'
+        run: git checkout cdeb5419 -- pipenv/routines/lock.py pipenv/routines/update.py
+      - if: matrix.code == 'main'
+        run: git checkout e9746bde -- pipenv
+      - run: |
+          python -m pip install --upgrade pip setuptools wheel
+          git submodule update --init --recursive
+          python -m pip install -e ".[tests,dev]"
+      - run: |
+          python -m pytest -n auto -q tests/integration/test_upgrade.py -k "outdated_default_pin or unlocked_default or default_pins" > new.log 2>&1 || true
+          tail -n 1 new.log
+          grep -aE "^(FAILED|ERROR) " new.log | cut -c1-260 | sort
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: 3.x
+      - run: |
+          python -m pip install pre-commit==4.6.0
+          pre-commit run --all-files --show-diff-on-failure
