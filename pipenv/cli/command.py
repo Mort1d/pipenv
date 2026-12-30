@@ -463,6 +463,11 @@ def cmd_update(args, state):
         state.installstate.categories = state.project.pipfile.get_package_categories()
     else:
         apply_default_categories(args, state)
+        # Keep any configured default categories when adding extras.
+        # With a named --dev update, putting [packages] first would add new
+        # packages there instead of in [dev-packages].
+        if not state.installstate.packages and not state.installstate.editables:
+            apply_extra_categories(args, state)
 
     # ``--outdated`` and ``--dry-run`` collapse downstream into a single
     # boolean (``outdated || bool(dry_run)``). ``RoutineContext`` does
@@ -553,8 +558,8 @@ def cmd_sync(args, state):
     if state.installstate.all_categories:
         state.installstate.categories = state.project.pipfile.get_package_categories()
     else:
-        apply_extra_categories(args, state)
         apply_default_categories(args, state)
+        apply_extra_categories(args, state)
 
     ctx = RoutineContext.from_cli(
         # target_env
@@ -738,24 +743,35 @@ def cmd_verify(args, state):
 
 def cmd_requirements(args, state):
     from pipenv.routines.requirements import generate_requirements
+    from pipenv.utils.pylock import PylockFormatError, PylockVersionError
 
     no_lock = args.no_lock
     from_pipfile = args.from_pipfile
     if no_lock:
         from_pipfile = True
 
-    generate_requirements(
-        project=state.project,
-        dev=args.dev,
-        dev_only=args.dev_only,
-        include_hashes=args.hash,
-        include_markers=not args.exclude_markers,
-        categories=args.categories,
-        from_pipfile=from_pipfile,
-        no_lock=no_lock,
-        include_index=not args.exclude_index,
-        pypi_mirror=state.pypi_mirror,
-    )
+    try:
+        generate_requirements(
+            project=state.project,
+            dev=args.dev,
+            dev_only=args.dev_only,
+            include_hashes=args.hash,
+            include_markers=not args.exclude_markers,
+            categories=args.categories,
+            from_pipfile=from_pipfile,
+            no_lock=no_lock,
+            include_index=not args.exclude_index,
+            pypi_mirror=state.pypi_mirror,
+        )
+    except (PylockFormatError, PylockVersionError) as exc:
+        err.print(
+            f"Error loading pylock.toml: {exc}",
+            style="bold red",
+            markup=False,
+            emoji=False,
+            soft_wrap=True,
+        )
+        sys.exit(1)
 
 
 def cmd_pylock(args, state):

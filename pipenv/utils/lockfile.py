@@ -400,16 +400,26 @@ class Lockfile:
 
         return j
 
-    def load_primary(self, *, repair=True, environment=None) -> dict:
+    def load_primary(
+        self, *, repair=True, environment=None, categories=None, pylock_file=None
+    ) -> dict:
         """Read the primary lock file in Pipfile.lock shape, env vars unexpanded.
 
-        For whole-lock readers (``requirements``, ``audit``). From
-        ``pylock.toml`` the index URLs are the Pipfile's, unexpanded, as
+        Pass categories to evaluate pylock markers for a specific selection, and
+        ``pylock_file`` to convert an already parsed pylock.
+        From ``pylock.toml`` the index URLs are the Pipfile's, unexpanded, as
         ``Pipfile.lock`` keeps them; the pylock reader expands credentials
         (GH-6910). Pass repair=False to avoid writing missing metadata to disk.
         """
         if self.pylock_is_primary:
-            return {**self.load_pylock(environment=environment), "_meta": self.meta()}
+            return {
+                **self.load_pylock(
+                    categories=categories,
+                    environment=environment,
+                    pylock_file=pylock_file,
+                ),
+                "_meta": self.meta(),
+            }
         return self.load(expand_env_vars=False, repair=repair)
 
     # ---- writer -----------------------------------------------------------
@@ -434,6 +444,11 @@ class Lockfile:
         lets :meth:`write` preserve existing locked extras on partial updates.
         """
         self._extras_data = extras_data
+
+    @property
+    def pending_extras_data(self) -> dict | None:
+        """Read the extra sections staged for the next lock write."""
+        return self._extras_data
 
     def _pylock_fallback_sources(self) -> list[dict]:
         sources = self._project.sources
@@ -477,16 +492,19 @@ class Lockfile:
             source.resolver_files_map(fallback_sources=sources),
         )
 
-    def load_pylock_extras(self, *, environment=None, path=None) -> dict:
+    def load_pylock_extras(
+        self, *, environment=None, path=None, pylock_file=None
+    ) -> dict:
         """Read locked optional-dependency sections from ``pylock.toml``."""
-        raw_path = self.pylock_location if path is None else path
-        if raw_path is None:
-            return {}
-        target = Path(raw_path)
-        if not target.exists():
-            return {}
-        pylock = PylockFile.from_path(target)
-        return pylock.extras_lock_sections(
+        if pylock_file is None:
+            raw_path = self.pylock_location if path is None else path
+            if raw_path is None:
+                return {}
+            target = Path(raw_path)
+            if not target.exists():
+                return {}
+            pylock_file = PylockFile.from_path(target)
+        return pylock_file.extras_lock_sections(
             environment=(
                 self._pylock_marker_environment() if environment is None else environment
             ),

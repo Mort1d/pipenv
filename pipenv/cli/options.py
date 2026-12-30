@@ -246,7 +246,8 @@ def _add_audit_subparser(subs):
     p.add_argument(
         "--locked",
         action="store_true",
-        help="Audit all lock categories or the ones selected by --categories.",
+        help="Audit all lock categories and project pylock extras, "
+        "or only the categories selected by --categories.",
     )
     _add_common_options(p)
     _add_system_option(p)
@@ -1650,10 +1651,10 @@ def apply_extra_categories(args, state):
         return
     # --extras adds to the default selection. With --dev, install and
     # uninstall write to [dev-packages] only, and do_install itself adds
-    # [packages] when it installs. sync uses the list as it is.
+    # [packages] when it installs. sync and update use this list directly.
     if not installstate.dev:
         selected = ["packages"]
-    elif args.command == "sync":
+    elif args.command in {"sync", "update"}:
         selected = ["packages", "dev-packages"]
     else:
         selected = ["dev-packages"]

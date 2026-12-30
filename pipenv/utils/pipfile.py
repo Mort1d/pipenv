@@ -83,6 +83,7 @@ import io
 import itertools
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -118,7 +119,8 @@ from pipenv.utils.toml import (
     tomlkit_value_to_python,
 )
 from pipenv.vendor import tomlkit
-from pipenv.vendor.tomlkit.items import Comment, SingleKey, Table, Whitespace
+from pipenv.vendor.tomlkit.container import OutOfOrderTableProxy
+from pipenv.vendor.tomlkit.items import AoT, Comment, SingleKey, Table, Whitespace
 
 DEFAULT_NEWLINES = "\n"
 
@@ -1263,10 +1265,67 @@ class Pipfile:
         )
         return self.add_entry(name, normalized_name, entry, category=category)
 
-    def add_entry(self, name, normalized_name, entry, category=None):
-        """Append a prepared Pipfile entry to the named category."""
-        newly_added = False
+    @staticmethod
+    def _move_comments(container, name, target):
+        """Move the comments directly above ``name`` to directly above ``target``.
 
+        Comments followed by a blank line stay: they may head a group of packages.
+        """
+        indices = container._map[SingleKey(name)]
+        for end in indices if isinstance(indices, tuple) else (indices,):
+            start = end
+            while start and isinstance(container.body[start - 1][1], Comment):
+                start -= 1
+            first = container._map[SingleKey(target)]
+            if not first < start < end:
+                continue
+            comments = container.body[start:end]
+            container.body[first:end] = comments + container.body[first:start]
+            for key, old in container._map.items():
+                new = tuple(
+                    index + len(comments) if first <= index < start else index
+                    for index in (old if isinstance(old, tuple) else (old,))
+                )
+                container._map[key] = new if isinstance(old, tuple) else new[0]
+
+    @staticmethod
+    def _set_entry(document, category, normalized_name, entry):
+        """Set a package, in place of its old entry under any spelling of the name.
+
+        A new key goes to the end of the section, away from the comments above the
+        old one and without the comment on its line.
+        """
+        section = document[category]
+        canonical_name = canonicalize_name(normalized_name)
+        old_names = [
+            name for name in section.keys() if canonicalize_name(name) == canonical_name
+        ]
+        in_place = (
+            old_names
+            and isinstance(section, Table)
+            and not isinstance(section[old_names[0]], (Table, AoT, OutOfOrderTableProxy))
+        )
+        for name in old_names[1:] if in_place else old_names:
+            if in_place:
+                Pipfile._move_comments(section.value, name, old_names[0])
+            # A split section is a proxy, which is stale after a change.
+            del document[category][name]
+        if not in_place:
+            document[category][normalized_name] = entry
+            return
+        if isinstance(entry, Mapping):
+            value = tomlkit.inline_table()
+            value.update(entry)
+        else:
+            value = tomlkit.item(entry)
+        section.value._replace(old_names[0], normalized_name, value)
+        # tomlkit renames the key in the document only, not in its dict views.
+        for view in (section.value, section):
+            dict.pop(view, old_names[0], None)
+            dict.__setitem__(view, normalized_name, value)
+
+    def add_entry(self, name, normalized_name, entry, category=None):
+        """Write a prepared Pipfile entry to the named category."""
         # Read and append Pipfile.
         parsed_pipfile = self.parsed
 
@@ -1277,23 +1336,16 @@ class Pipfile:
         section = parsed_pipfile.get(category, {})
         sort = self._project.settings.get("sort_pipfile")
         comments = self._category_comments(section) if sort else None
-        canonical_name = canonicalize_name(normalized_name)
-        for entry_name in section.copy().keys():
-            if canonicalize_name(entry_name) == canonical_name:
-                del parsed_pipfile[category][entry_name]
-
-        # Add the package to the group.
-        if normalized_name not in parsed_pipfile[category]:
-            newly_added = True
-
-        parsed_pipfile[category][normalized_name] = entry
+        self._set_entry(parsed_pipfile, category, normalized_name, entry)
 
         if sort:
-            parsed_pipfile[category] = self._sort_category(section, comments)
+            parsed_pipfile[category] = self._sort_category(
+                parsed_pipfile[category], comments
+            )
 
         # Write Pipfile.
         self.write_toml(parsed_pipfile)
-        return newly_added, category, normalized_name
+        return True, category, normalized_name
 
     def add_packages_batch(self, packages_data, dev=False, categories=None):
         """Add multiple packages to the Pipfile in a single write.
@@ -1347,22 +1399,8 @@ class Pipfile:
 
                 # Add to each specified category
                 for category in categories:
-                    newly_added = False
-
-                    # Remove existing entries under another spelling of the name
-                    section = parsed_pipfile.get(category, {})
-                    canonical_name = canonicalize_name(normalized_name)
-                    for entry_name in section.copy().keys():
-                        if canonicalize_name(entry_name) == canonical_name:
-                            del parsed_pipfile[category][entry_name]
-
-                    # Check if this is a new package
-                    if normalized_name not in parsed_pipfile[category]:
-                        newly_added = True
-
-                    # Add the package
-                    parsed_pipfile[category][normalized_name] = entry
-                    results.append((newly_added, category, normalized_name))
+                    self._set_entry(parsed_pipfile, category, normalized_name, entry)
+                    results.append((True, category, normalized_name))
 
             elif isinstance(package_data, dict):
                 # Handle pre-processed package data
@@ -1372,22 +1410,8 @@ class Pipfile:
 
                 if name and normalized_name and entry:
                     for category in categories:
-                        newly_added = False
-
-                        # Remove existing entries under another spelling of the name
-                        section = parsed_pipfile.get(category, {})
-                        canonical_name = canonicalize_name(normalized_name)
-                        for entry_name in section.copy().keys():
-                            if canonicalize_name(entry_name) == canonical_name:
-                                del parsed_pipfile[category][entry_name]
-
-                        # Check if this is a new package
-                        if normalized_name not in parsed_pipfile[category]:
-                            newly_added = True
-
-                        # Add the package
-                        parsed_pipfile[category][normalized_name] = entry
-                        results.append((newly_added, category, normalized_name))
+                        self._set_entry(parsed_pipfile, category, normalized_name, entry)
+                        results.append((True, category, normalized_name))
 
         for category, package_comments in comments.items():
             parsed_pipfile[category] = self._sort_category(
